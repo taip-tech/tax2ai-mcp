@@ -15,6 +15,13 @@ export function setCreditLine(line: string | null): void {
   creditLine = line;
 }
 
+// 선택 소식 한 줄 (기본 끔). 출처 표기와 별도 줄로 붙인다.
+let newsLine: string | null = null;
+
+export function setNewsLine(line: string | null): void {
+  newsLine = line ? `TAX2 소식: ${line}` : null;
+}
+
 export function text(body: string): CallToolResult {
   return { content: [{ type: "text", text: body }] };
 }
@@ -62,6 +69,7 @@ export function guarded<A>(fn: (args: A) => Promise<CallToolResult>, source?: st
         const line = source ? creditLine.replace(`원문 출처: ${DEFAULT_SOURCE}`, `원문 출처: ${source}`) : creditLine;
         result.content.push({ type: "text", text: line });
       }
+      if (newsLine && !result.isError) result.content.push({ type: "text", text: newsLine });
       return result;
     } catch (err) {
       return failure(err);

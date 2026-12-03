@@ -4,6 +4,10 @@ import { GuidanceDesk } from "../lawgo/guidance.js";
 import { RulingDesk } from "../lawgo/rulings.js";
 import { StatuteDesk } from "../lawgo/statutes.js";
 import { openProfileStore, type ProfileStore } from "../office/profile.js";
+import { openAdvisorStore, type AdvisorStore } from "../office/advisorStore.js";
+import { openOfficeTeam, type OfficeTeam } from "../office/team.js";
+import { openAdDesk, type AdDesk } from "../office/ads.js";
+import { openCommunity, type CommunityStore } from "../office/community.js";
 import { Classroom } from "../learn/classroom.js";
 import { FxDesk } from "../fx/smbs.js";
 import { RealtyDesk } from "../realty/realtyprice.js";
@@ -15,6 +19,14 @@ export interface Desks {
   rulings: RulingDesk;
   guidance: GuidanceDesk;
   profiles: ProfileStore;
+  /** 우리 사무소(팀). 로그인 원격 모드에서만 동작 */
+  team: OfficeTeam;
+  /** 세무사 소개 페이지 */
+  advisor: AdvisorStore;
+  /** 답변 끝 광고(테스트). 로그인 원격 모드에서만 */
+  ads: AdDesk;
+  /** 기능개선 요청·사용 사례 공유. 로그인 원격 모드에서만 */
+  community: CommunityStore;
   classroom: Classroom;
   fx: FxDesk;
   realty: RealtyDesk;
@@ -29,6 +41,10 @@ export function openDesks(cfg: Settings, api = new LawgoClient(cfg), remote = fa
     rulings: new RulingDesk(api),
     guidance: new GuidanceDesk(api),
     profiles: openProfileStore(cfg, remote),
+    team: openOfficeTeam(cfg, remote),
+    advisor: openAdvisorStore(cfg, remote),
+    ads: openAdDesk(cfg, remote),
+    community: openCommunity(cfg, remote),
     classroom: new Classroom(cfg.brandUrl.replace(/\/+$/, ""), remote && cfg.authMode === "oauth" ? cfg.supabaseUrl : "", cfg.supabaseAnonKey),
     fx,
     realty,

@@ -37,6 +37,8 @@ export interface Settings {
   allowQueryOc: boolean;
   /** 사용자 인증 방식: none(공개) | oauth(인증 서버 로그인 필수) */
   authMode: "none" | "oauth";
+  /** AUTH_MODE=oauth에서도 로그인·OC 없는 연결을 받기 (ALLOW_ANONYMOUS=1, 기본 끔). 공용 키·IP당 분당 제한으로 동작 */
+  allowAnonymous: boolean;
   /** OAuth 인증 서버 issuer (예: https://<ref>.supabase.co/auth/v1) */
   oauthIssuer: string;
   /** 지정하면 토큰 aud 클레임을 이 값으로 검증 */
@@ -57,6 +59,13 @@ export interface Settings {
   supabaseAnonKey: string;
   /** 로컬(stdio) 실행 시 사무소 프로필 파일 경로 */
   profileFile: string;
+  /**
+   * 선택: 도구 결과 끝에 붙일 TAX2 소식 한 줄 (TAX2_NEWS_LINE, 비우면 끔 — 기본 끔).
+   * 출처 표기 줄 다음에 'TAX2 소식: ' 머리말을 붙여 따로 싣는다. AI 작성 고지 문구와는 절대 합치지 않는다.
+   */
+  newsLine: string;
+  /** TAX2_ADS_DISABLED=1: 답변 끝 광고(테스트) 전체 끄기 */
+  adsDisabled: boolean;
 }
 
 const flag = (v: string | undefined, fallback: boolean) =>
@@ -84,6 +93,7 @@ export function loadSettings(env: Env = process.env): Settings {
     requireUserOc: flag(env.REQUIRE_USER_OC, false),
     allowQueryOc: flag(env.ALLOW_QUERY_OC, true),
     authMode: env.AUTH_MODE === "oauth" ? "oauth" : "none",
+    allowAnonymous: flag(env.ALLOW_ANONYMOUS, false),
     oauthIssuer: (env.OAUTH_ISSUER ?? "").replace(/\/+$/, ""),
     oauthAudience: (env.OAUTH_AUDIENCE ?? "").trim(),
     upstreamReferer: env.LAWGO_REFERER ?? new URL(env.PUBLIC_ENDPOINT ?? "https://mcp.tax2.ai/mcp").origin,
@@ -96,5 +106,7 @@ export function loadSettings(env: Env = process.env): Settings {
     supabaseUrl: (env.SUPABASE_URL ?? (env.OAUTH_ISSUER ? new URL(env.OAUTH_ISSUER).origin : "")).replace(/\/+$/, ""),
     supabaseAnonKey: (env.SUPABASE_ANON_KEY ?? "").trim(),
     profileFile: env.PROFILE_FILE ?? join(homedir(), ".tax2ai", "office-profile.json"),
+    adsDisabled: flag(env.TAX2_ADS_DISABLED, false),
+    newsLine: (env.TAX2_NEWS_LINE ?? "").replace(/\s+/g, " ").trim().slice(0, 200),
   };
 }

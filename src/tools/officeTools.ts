@@ -39,12 +39,23 @@ import {
   mergeProfile,
   OFFICE_SIZES,
   PRACTICE_AREAS,
+  PROFILE_FIELDS,
   ProfileUnavailable,
   type ClientSegment,
   type OfficeProfile,
   type OfficeSize,
   type ProfileStore,
 } from "../office/profile.js";
+import {
+  canManage,
+  layerOfficeProfile,
+  loadEffectiveProfile,
+  roleLabel as officeRoleLabel,
+  SHARED_ONLY_MANAGERS,
+  sharedOnly,
+  TeamError,
+  type MyOffice,
+} from "../office/team.js";
 import { OFFLINE, READ_ONLY, type Desks } from "./context.js";
 import { needsInput, type Question } from "./intake.js";
 import { guarded, text } from "./reply.js";
@@ -60,13 +71,6 @@ const PROFILE_HINT =
   "※ 사무소 정보를 등록하면 [ ] 자리가 자동으로 채워집니다. 대화로 등록(office_profile)하거나 tax2.ai 마이페이지 > 우리 사무소에서 설정하세요 (두 곳은 같은 정보입니다).";
 const keysOf = <T extends Record<string, string>>(o: T) => Object.keys(o) as [keyof T & string, ...(keyof T & string)[]];
 
-async function loadProfileSafe(store: ProfileStore): Promise<{ profile: OfficeProfile; note?: string }> {
-  try {
-    return { profile: (await store.load()) ?? {} };
-  } catch (err) {
-    return { profile: {}, note: `※ 사무소 프로필을 불러오지 못했습니다: ${err instanceof Error ? err.message : err}` };
-  }
-}
 
 // ── 자료요청문 ─────────────────────────────────────────────
 
@@ -291,6 +295,17 @@ function reportFindings(findings: PostingFinding[], verified: Map<string, string
   return [`⚠ 표현 점검: ${findings.length}건`, ...rows].join("\n");
 }
 
+const PROFILE_FIELD_NAMES: Record<string, string> = Object.fromEntries(
+  Object.entries(PROFILE_FIELDS).map(([k, v]) => [k, v.replace(/\(.*\)/, "").trim()]),
+);
+
+/** 프로필 머리말: 사무소 소속이면 사무소명·내 역할, 아니면 저장 위치 */
+function profileHead(title: string, office: MyOffice | undefined, where: string): string {
+  if (!office) return `${title} (저장 위치: ${where})`;
+  const who = canManage(office.me.role) ? "대표·관리자 — 공용 정보 수정 가능" : "공용 정보는 대표·관리자만 수정";
+  return `${title} — 소속 사무소: ${office.office.name} · 내 역할: ${officeRoleLabel(office.me.role)} (${who})\n※ 내 역할을 뺀 항목은 사무소 공용 정보로, 사무소 구성원이 함께 씁니다.`;
+}
+
 // ── 등록 ──────────────────────────────────────────────────
 
 export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileStore): void {
@@ -301,7 +316,7 @@ export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileS
     {
       title: "사무소 프로필",
       description:
-        "자료요청문·채용공고에 자동으로 들어갈 사무소 정보(사무소명, 대표세무사, 연락처, 주소, 자료 제출 방법, 자료 마감 기준일수, 말투)와 사무소 구성(내 역할, 규모, 주력 업무, 주요 고객층)을 보거나 저장합니다. tax2.ai 마이페이지 > 우리 사무소 화면과 같은 정보라 어느 쪽에서 바꿔도 함께 반영됩니다. 저장할 때는 바꿀 항목만 넣으면 되고, 빈 문자열은 그 항목을 지웁니다. 고객 정보는 저장하지 않습니다.",
+        "자료요청문·채용공고에 자동으로 들어갈 사무소 정보(사무소명, 대표세무사, 연락처, 주소, 자료 제출 방법, 자료 마감 기준일수, 말투)와 사무소 구성(내 역할, 규모, 주력 업무, 주요 고객층)을 보거나 저장합니다. tax2.ai 마이페이지 > 우리 사무소 화면과 같은 정보라 어느 쪽에서 바꿔도 함께 반영됩니다. 사무소(office_team)에 소속돼 있으면 내 역할을 뺀 항목은 사무소 공용 정보로 구성원 전체가 함께 쓰며, 대표·관리자만 바꿀 수 있습니다. 저장할 때는 바꿀 항목만 넣으면 되고, 빈 문자열은 그 항목을 지웁니다. 고객 정보는 저장하지 않습니다.",
       inputSchema: {
         action: z.enum(["view", "save"]).default("view"),
         officeName: z.string().max(100).optional(),
@@ -323,15 +338,46 @@ export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileS
     },
     guarded(async ({ action, ...fields }) => {
       try {
+        const personal = await store.load();
+        const office = await d.team.load();
         if (action === "view") {
-          const p = await store.load();
-          return text(`■ 사무소 프로필 (저장 위치: ${store.where})\n${describeProfile(p)}\n\n웹에서 보기·수정: ${webSettings}${p ? "" : `\n${PROFILE_HINT.replace("※ ", "")}`}`);
+          const p = layerOfficeProfile(personal, office);
+          const empty = !Object.keys(p).length;
+          return text(`${profileHead("■ 사무소 프로필", office, store.where)}\n${describeProfile(p)}\n\n웹에서 보기·수정: ${webSettings}${empty ? `\n${PROFILE_HINT.replace("※ ", "")}` : ""}`);
         }
-        const merged = mergeProfile(await store.load(), fields as OfficeProfile);
-        await store.save(merged);
-        return text(`■ 사무소 프로필을 저장했습니다 (저장 위치: ${store.where})\n${describeProfile(merged)}\n\n웹에서도 바로 확인할 수 있습니다: ${webSettings}`);
+        const patch = fields as OfficeProfile;
+        if (!office) {
+          const merged = mergeProfile(personal, patch);
+          await store.save(merged);
+          return text(`■ 사무소 프로필을 저장했습니다 (저장 위치: ${store.where})\n${describeProfile(merged)}\n\n웹에서도 바로 확인할 수 있습니다: ${webSettings}`);
+        }
+        // 사무소 소속: 내 역할은 개인 저장, 나머지는 사무소 공용 정보(대표·관리자만)
+        const { myRole, ...shared } = patch;
+        const sharedKeys = Object.keys(shared).filter((k) => shared[k as keyof typeof shared] !== undefined);
+        const notes: string[] = [];
+        let mine = personal;
+        if (myRole !== undefined) {
+          mine = mergeProfile(personal, { myRole });
+          await store.save(mine);
+          notes.push("내 역할을 저장했습니다 (개인 정보).");
+        }
+        let current: MyOffice = office;
+        if (sharedKeys.length) {
+          if (canManage(office.me.role)) {
+            await d.team.saveSharedProfile(office, mergeProfile(sharedOnly(office.office.profile), shared));
+            current = (await d.team.load()) ?? office;
+            notes.push(`사무소 공용 정보를 저장했습니다 (${office.office.name} 구성원 전체에 반영).`);
+          } else {
+            const names = sharedKeys.map((k) => PROFILE_FIELD_NAMES[k] ?? k).join(", ");
+            notes.push(`[NOT_ALLOWED] ${names}: ${SHARED_ONLY_MANAGERS} (내 역할: ${officeRoleLabel(office.me.role)})`);
+          }
+        }
+        return text(
+          `${profileHead("■ 사무소 프로필", current, store.where)}\n${notes.map((n) => `- ${n}`).join("\n")}\n\n${describeProfile(layerOfficeProfile(mine, current))}\n\n웹에서도 바로 확인할 수 있습니다: ${webSettings}`,
+        );
       } catch (err) {
         if (err instanceof ProfileUnavailable) return text(`[PROFILE_UNAVAILABLE] ${err.message}`);
+        if (err instanceof TeamError) return text(`[OFFICE_ERROR] ${err.message}`);
         throw err;
       }
     }),
@@ -390,7 +436,7 @@ export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileS
       }
       if (!a.channel) qs.push({ arg: "channel", ask: "어떤 형식으로 보낼까요?", choices: CHANNELS.map((c) => ({ label: c.label, value: c.value })) });
       // 사무소 설정의 주요 고객층이 있으면 업종을 물어 업종별 자료를 더한다
-      const { profile, note } = await loadProfileSafe(store);
+      const { profile, note } = await loadEffectiveProfile(store, d.team);
       const segments = profile.clientSegments ?? [];
       if (!a.industry && segments.length && (!kind || industryApplies(kind)))
         qs.push({ arg: "industry", ask: "이 고객의 업종은? (사무소 설정의 주요 고객층)", choices: [...segments.map((s) => ({ label: CLIENT_SEGMENTS[s], value: s })), { label: "해당 없음·기타", value: "general" }] });
@@ -495,7 +541,7 @@ export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileS
       if (!a.style) qs.push({ arg: "style", ask: "어디에 올릴 공고인가요?", choices: [{ label: "채용사이트 (사람인·잡코리아 등) 붙여넣기용", value: "jobsite" }, { label: "카카오톡·SNS·블로그용 짧은 버전", value: "short" }] });
       if (qs.length) return needsInput("draft_job_posting", "채용공고 작성", qs);
 
-      const { profile, note } = await loadProfileSafe(store);
+      const { profile, note } = await loadEffectiveProfile(store, d.team);
       const base = ROLE_DEFAULTS[a.role!];
       const posting = renderPosting({
         role: a.role!,
@@ -558,7 +604,7 @@ export function registerOfficeTools(server: McpServer, d: Desks, store: ProfileS
       annotations: READ_ONLY,
     },
     guarded(async ({ posting, payUnit, payAmount, monthlyHours, year }) => {
-      const { profile } = await loadProfileSafe(store);
+      const { profile } = await loadEffectiveProfile(store, d.team);
       const findings = scanPosting(posting);
       const verified = findings.length ? await verifyLawRefs(d, findings) : new Map<string, string>();
       const y = year ?? +todayIso().slice(0, 4);

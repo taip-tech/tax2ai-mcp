@@ -72,10 +72,10 @@ function fakeFetch(log: string[] = [], over: Record<string, string> = {}): Realt
   };
 }
 
-async function connect(fetcher: RealtyFetcher) {
+async function connect(fetcher: RealtyFetcher, opts: Parameters<typeof buildServer>[1] = {}) {
   const cfg = { ...loadSettings({}), oc: "tester" };
   const desks = openDesks(cfg, new LawgoClient(cfg), false, new FxDesk(), new RealtyDesk(fetcher, () => new Date("2026-11-26T03:00:00Z")));
-  const server = buildServer(desks);
+  const server = buildServer(desks, opts);
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "t", version: "0" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -160,4 +160,22 @@ test("public_price apartment: 사이트 열람 제한·오류 화면은 오류�
   const b = await broken({ kind: "land", address: "서울 강남구 역삼동 737" });
   assert.equal(b.isError, true);
   assert.match(b.text, /\[UPSTREAM\] .*오류 화면/);
+});
+
+test("public_price: asOf로 적용 가격 선택, 사용자 설정(최근 n년·평 환산·유의사항 생략)", async () => {
+  const call = await connect(fakeFetch());
+  const r = await call({ kind: "land", address: "서울 강남구 역삼동 737", area: 100, asOf: "2026-03-15" });
+  assert.match(r.text, /\*\*2025년\(기준일 2025\.01\.01\) 67,300,000원\/㎡\*\*/);
+  assert.match(r.text, /\[적용 가격\] 평가기준일 2026-03-15 현재 공시된 가장 최근 가격[\s\S]*2026년 가격은 공시일 2026\.04\.30 평가기준일 이후라 직전 가격/);
+  assert.match(r.text, /세무 적용 시 확인/);
+
+  const { effectiveToolPrefs } = await import("../src/office/toolPrefs.ts");
+  const custom = await connect(fakeFetch(), { toolPrefs: effectiveToolPrefs({ realty: { years: 3, pyeong: true, notes: false, basis: "year" } }) });
+  const apt = await custom({ kind: "apartment", address: "서울 강남구 역삼동 757 역삼래미안 101동 102호", asOf: "2026-03-15" });
+  assert.match(apt.text, /전용 59\.4㎡ \(17\.97평\)/);
+  assert.match(apt.text, /\*\*2026\.1\.1 기준 1,638,000,000원\*\*/);
+  assert.match(apt.text, /2026년 공시가격\(기준일 2026\.1\.1\)을 적용/);
+  assert.doesNotMatch(apt.text, /세무 적용 시 확인/);
+  const land = await custom({ kind: "land", address: "서울 강남구 역삼동 737", area: 100 });
+  assert.match(land.text, /100㎡ \(30\.25평\)/);
 });

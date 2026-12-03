@@ -112,6 +112,14 @@ function callsTool(body: unknown): boolean {
   return list.some((m) => typeof m === "object" && m !== null && (m as { method?: unknown }).method === "tools/call");
 }
 
+/** 연결 초기화 요청인가 (안내문은 이 응답에만 실린다) */
+function initializes(body: unknown): boolean {
+  const list = Array.isArray(body) ? body : [body];
+  return list.some((m) => typeof m === "object" && m !== null && (m as { method?: unknown }).method === "initialize");
+}
+
+const GUIDANCE_TIMEOUT_MS = 1500;
+
 export function createMcpHandler(
   cfg: Settings,
   desks: Desks = openDesks(cfg, undefined, true),
@@ -194,7 +202,9 @@ export function createMcpHandler(
       const auth = String(req.headers.authorization ?? "");
       const m = /^Bearer\s+(.+)$/i.exec(auth);
       // 비회원: 본인 OC를 실어 보내면 로그인 없이 쓴다. 호출은 그 키로만 나가고(공용 키 미사용), 로그인 전용 도구는 막힌다
-      if (!m && !oc) {
+      // ALLOW_ANONYMOUS=1이면 토큰·OC가 없어도 통과시킨다 — 공용 키(하루 한도)와 IP당 분당 제한으로 쓰고, 로그인 전용 도구는 막힌다.
+      // 토큰을 실어 보낸 클라이언트는 그대로 로그인 사용자로 처리한다
+      if (!m && !oc && !cfg.allowAnonymous) {
         res.setHeader("WWW-Authenticate", bearerChallenge(cfg));
         return reply(res, 401, { error: "login_required", message: `${cfg.brandName} 로그인이 필요합니다.` });
       }
@@ -222,14 +232,24 @@ export function createMcpHandler(
     }
     try {
       const body = await readJson(req as IncomingWithBody);
-      const server = buildServer(desks);
+      const user = caller && bearer ? { userId: caller.userId, token: bearer } : undefined;
+      // 연결 안내문(initialize 응답)에 사무소 지침을 싣는다. 도구 설정은 목록·호출 요청마다 필요하므로 로그인 요청이면 늘 읽는다
+      // (둘 다 60초 캐시, 동시에 짧게 기다리고 실패하면 지침 없음·기본 설정으로 그대로 진행)
+      // 광고(테스트)도 로그인 사용자만 같은 시간 안에 읽는다. 비로그인·OC 전용 연결은 늘 광고 없음
+      const [officeGuidance, toolPrefs, ads] = user
+        ? await Promise.all([
+            initializes(body) ? desks.team.guidance(user, GUIDANCE_TIMEOUT_MS) : undefined,
+            desks.team.toolPrefs(user, GUIDANCE_TIMEOUT_MS),
+            desks.ads.eligible(user, GUIDANCE_TIMEOUT_MS).catch(() => []),
+          ])
+        : [undefined, undefined, []];
+      const server = buildServer(desks, { officeGuidance, toolPrefs, ads });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on("close", () => {
         void transport.close();
         void server.close();
       });
       await server.connect(transport);
-      const user = caller && bearer ? { userId: caller.userId, token: bearer } : undefined;
       // 우선순위: 연결에 실어 보낸 키(헤더·?oc=) > 계정에 저장한 키 > 서버 공용 키
       const key = oc ?? (user && callsTool(body) ? await savedKey(user) : undefined);
       await runAsUser(user, () => runWithUserKey(key, () => transport.handleRequest(req, res, body)));

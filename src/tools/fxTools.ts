@@ -3,10 +3,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CURRENCIES, normalizeCurrency, normalizeDate, SMBS_PAGE, type FxDay, type FxDesk, type FxRate, unitOf } from "../fx/smbs.js";
+import { effectiveToolPrefs, type EffectiveToolPrefs } from "../office/toolPrefs.js";
 import { READ_ONLY } from "./context.js";
 import { guarded, paged, text } from "./reply.js";
-
-const MAJOR = ["USD", "JPY", "EUR", "CNH", "GBP", "HKD", "VND"];
 
 const dateLike = z.union([z.string(), z.number()]).describe("YYYY-MM-DD 권장. 2026.11.20, 20261120, 엑셀 날짜 일련번호도 가능");
 
@@ -26,7 +25,8 @@ const TAX_NOTES = [
   "※ 휴일 대체(직전 고시일)·원 미만 처리는 사무소 기준과 거래 계약 조건을 확인하세요.",
 ];
 
-export function registerFxTools(server: McpServer, fx: FxDesk): void {
+export function registerFxTools(server: McpServer, fx: FxDesk, prefs: EffectiveToolPrefs = effectiveToolPrefs(undefined)): void {
+  const notes = prefs.fx.notes ? TAX_NOTES : [];
   server.registerTool(
     "exchange_rate",
     {
@@ -38,7 +38,7 @@ export function registerFxTools(server: McpServer, fx: FxDesk): void {
       ].join("\n"),
       inputSchema: {
         dates: z.array(dateLike).max(100).optional().describe("환율을 볼 날짜들 (rows 없이 날짜별 환율표만 볼 때)"),
-        currencies: z.array(z.string()).max(60).optional().describe("보여 줄 통화 (없으면 날짜 1개는 전 통화, 여러 날짜는 주요 통화)"),
+        currencies: z.array(z.string()).max(60).optional().describe("보여 줄 통화 (없으면 날짜 1개는 전 통화, 여러 날짜는 사용자 설정의 기본 통화)"),
         rows: z
           .array(
             z.object({
@@ -51,13 +51,15 @@ export function registerFxTools(server: McpServer, fx: FxDesk): void {
           .max(1000)
           .optional()
           .describe("엑셀 등에서 읽은 거래 행. 행마다 해당 일자 환율과 원화 환산액을 계산"),
-        holiday: z.enum(["previous", "none"]).default("previous").describe("previous=고시 없는 날은 직전 고시일 환율, none=비워 둠"),
-        rounding: z.enum(["floor", "round", "none"]).default("floor").describe("원화 환산액 원 미만 처리: floor=절사, round=반올림, none=소수 둘째 자리"),
+        holiday: z.enum(["previous", "none"]).optional().describe("previous=고시 없는 날은 직전 고시일 환율, none=비워 둠. 사용자가 말하지 않았으면 빼세요 (사용자 설정 → 기본 previous)"),
+        rounding: z.enum(["floor", "round", "none"]).optional().describe("원화 환산액 원 미만 처리: floor=절사, round=반올림, none=소수 둘째 자리. 사용자가 말하지 않았으면 빼세요 (사용자 설정 → 기본 floor)"),
         cursor: z.number().int().min(0).optional(),
       },
       annotations: READ_ONLY,
     },
-    guarded(async ({ dates, currencies, rows, holiday, rounding, cursor }) => {
+    guarded(async ({ dates, currencies, rows, holiday: holidayArg, rounding: roundingArg, cursor }) => {
+      const holiday = holidayArg ?? prefs.fx.holiday;
+      const rounding = roundingArg ?? prefs.fx.rounding;
       const previous = holiday === "previous";
       if (!rows?.length && !dates?.length) return text("[BAD_INPUT] dates 또는 rows 중 하나는 필요합니다. 예: dates=[\"2026-11-20\"]");
 
@@ -107,7 +109,7 @@ export function registerFxTools(server: McpServer, fx: FxDesk): void {
           substituted ? `* 표시: 거래일에 고시가 없어(주말·공휴일·당일 고시 전) 직전 고시일 환율을 적용한 행 ${substituted}건` : "",
           bad.length ? `\n[확인 필요]\n${bad.map((b) => `- ${b}`).join("\n")}` : "",
           "",
-          ...TAX_NOTES,
+          ...notes,
         ]
           .filter((l, i, a) => l !== "" || a[i - 1] !== "")
           .join("\n");
@@ -121,7 +123,7 @@ export function registerFxTools(server: McpServer, fx: FxDesk): void {
       const isoDates = [...new Set(dateList.flatMap((d) => (d.iso ? [d.iso] : [])))].sort();
       if (!isoDates.length) return text(`[BAD_INPUT] 날짜를 읽지 못했습니다: ${badDates.join(", ")}`);
       const days = await fx.resolveMany(isoDates, previous);
-      const codes = wanted.length ? wanted.flatMap((w) => (w.code ? [w.code] : [])) : isoDates.length === 1 ? Object.keys(CURRENCIES) : MAJOR;
+      const codes = wanted.length ? wanted.flatMap((w) => (w.code ? [w.code] : [])) : isoDates.length === 1 ? Object.keys(CURRENCIES) : prefs.fx.currencies;
 
       const out: string[] = [];
       if (isoDates.length === 1) {
@@ -148,7 +150,7 @@ export function registerFxTools(server: McpServer, fx: FxDesk): void {
       }
       if (unknown.length) out.push("", `[확인 필요] 서울외국환중개 고시 통화가 아님: ${unknown.join(", ")}`);
       if (badDates.length) out.push("", `[확인 필요] 읽지 못한 날짜: ${badDates.join(", ")}`);
-      out.push("", ...TAX_NOTES);
+      if (notes.length) out.push("", ...notes);
       return paged(out.join("\n"), cursor, 12_000, false);
     }, "서울외국환중개(smbs.biz)"),
   );

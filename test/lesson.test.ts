@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AccessEnded, Classroom, NotInClass, TranscriptAsFile, normalizeLessonKey } from "../src/learn/classroom.ts";
+import { AccessEnded, Classroom, JOIN_CODE, NotInClass, TranscriptAsFile, normalizeLessonKey } from "../src/learn/classroom.ts";
 import { runAsUser } from "../src/office/caller.ts";
 
 const UID = "11111111-1111-4111-8111-111111111111";
@@ -18,7 +18,7 @@ test("교시 이름 해석", () => {
 });
 
 type Call = { url: string; method: string; headers: Record<string, string>; body?: string };
-function fakeFetch(member: boolean, opts: { blocked?: boolean; until?: string | null; joinError?: string; prevId?: string } = {}) {
+function fakeFetch(member: boolean, opts: { blocked?: boolean; until?: string | null; joinError?: string; prevId?: string; lectureSlug?: string } = {}) {
   const calls: Call[] = [];
   const fn = (async (input: string | URL, init: RequestInit = {}) => {
     const url = String(input);
@@ -28,7 +28,7 @@ function fakeFetch(member: boolean, opts: { blocked?: boolean; until?: string | 
       return json({ slug: "seoul2_261104", key: "day1-session1", label: "1일차 1교시", title: "AI 기본", url: "https://www.tax2.ai/x", aiLessonId: "seoul2-day1-session1", open: true, sections: [{ id: "a", title: "섹션", text: "본문" }] });
     }
     if (url.includes("/rest/v1/learn_members")) return json(member ? [{ class_id: CLS, name: "홍길동", org: "OO세무", blocked: opts.blocked ?? false }] : []);
-    if (url.includes("/rest/v1/learn_classes")) return json([{ name: "서울2기", access_until: opts.until ?? null }]);
+    if (url.includes("/rest/v1/learn_classes")) return json([{ name: "서울2기", access_until: opts.until ?? null, lecture_slug: opts.lectureSlug ?? null }]);
     if (url.includes("/rest/v1/rpc/learn_join") && opts.joinError) return new Response(JSON.stringify({ message: opts.joinError }), { status: 400 });
     if (url.includes("/rest/v1/rpc/learn_join")) return json([{ class_id: CLS, class_name: "서울2기" }]);
     if (url.includes("/storage/v1/object/")) return json({ Key: "ok" });
@@ -156,4 +156,44 @@ test("학습 소감 없이도 제출된다 — 새 제출은 '(소감 없음)', 
   await runAsUser({ userId: UID, token: "tok" }, () => room2.submit({ lesson, reflection: "  " }));
   const patch = JSON.parse(g.calls.find((c) => c.method === "PATCH")!.body!);
   assert.equal("reflection" in patch, false);
+});
+
+test("강의 고르기: course가 있으면 그 강의, 없으면 참여한 반의 강의, 그것도 없으면 기본 강의", async () => {
+  const f = fakeFetch(true, { lectureSlug: "jungbu2_261125" });
+  const room = new Classroom("https://tax2.ai", "https://db.example", "anon", f.fn);
+  assert.equal(await room.courseSlug("daegu_261202"), "daegu_261202");
+  assert.equal(await room.courseSlug(), "seoul2_261104"); // 로그인 안 함 → 기본
+  await runAsUser({ userId: UID, token: "tok" }, async () => {
+    assert.equal(await room.courseSlug(), "jungbu2_261125");
+    assert.equal(await room.courseSlug("JUNGBU2_261125 "), "jungbu2_261125");
+    assert.equal(await room.courseSlug("../etc"), "jungbu2_261125"); // 잘못된 값은 무시
+    const cls = f.calls.find((c) => c.url.includes("/rest/v1/learn_classes"));
+    assert.match(cls!.url, /lecture_slug:settings->>lectureSlug/);
+  });
+  const none = fakeFetch(false);
+  const room2 = new Classroom("https://tax2.ai", "https://db.example", "anon", none.fn);
+  await runAsUser({ userId: UID, token: "tok" }, async () => assert.equal(await room2.courseSlug(), "seoul2_261104"));
+});
+
+test("교재 읽기는 고른 강의 주소로 부른다", async () => {
+  const f = fakeFetch(true);
+  const room = new Classroom("https://tax2.ai", "https://db.example", "anon", f.fn);
+  await room.readLesson("day1-session2", "jungbu2_261125");
+  assert.ok(f.calls.some((c) => c.url.includes("/api/lessons/jungbu2_261125?lesson=day1-session2")));
+});
+
+test("강의 비밀번호로 반 참여(대문자로 바꿔 learn_join에 넘김)", async () => {
+  const f = fakeFetch(true);
+  const room = new Classroom("https://tax2.ai", "https://db.example", "anon", f.fn);
+  await runAsUser({ userId: UID, token: "tok" }, () => room.join("jungbu2ai", "홍길동", ""));
+  const call = f.calls.find((c) => c.url.includes("/rpc/learn_join"));
+  assert.equal(JSON.parse(call!.body!).p_code, "JUNGBU2AI");
+});
+
+test("참여 코드 형식: 6자리 코드와 강의 비밀번호 모두 받고, 기호·너무 짧은 값은 거절", () => {
+  assert.ok(JOIN_CODE.test("7EHH5M"));
+  assert.ok(JOIN_CODE.test("jungbu2ai"));
+  assert.ok(!JOIN_CODE.test("abc"));
+  assert.ok(!JOIN_CODE.test("jungbu 2ai"));
+  assert.ok(!JOIN_CODE.test("a".repeat(21)));
 });

@@ -12,7 +12,7 @@
 /plugin marketplace add taip-tech/tax2ai-mcp
 /plugin install tax2ai@tax2ai
 ```
-설치할 때 법제처 OC를 물어봅니다. 법령·결정례 조회에는 본인 OC가 필요합니다. 먼저 open.law.go.kr 신청 정보의 서버 도메인에 `mcp.tax2.ai`를 등록하세요. 비워 두면 tax2.ai 계정에 저장한 OC를 씁니다.
+설치할 때 법제처 OC를 물어봅니다(선택). 비워 두면 tax2.ai 계정에 저장한 OC를, 그것도 없으면 TAX2 공용 키(하루 한도 있음)를 씁니다. 본인 OC를 넣으려면 먼저 open.law.go.kr 신청 정보의 서버 도메인에 `mcp.tax2.ai`를 등록하세요.
 
 ## 개인정보
 입력한 질문·원고·OC는 저장하지 않습니다. 자세한 내용: https://mcp.tax2.ai/privacy

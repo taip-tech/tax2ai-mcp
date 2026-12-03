@@ -6,7 +6,12 @@
 import { randomBytes } from "node:crypto";
 import { currentUser } from "../office/caller.js";
 
+// 강의(교재) 고르기: ① 교재 화면 버튼이 넘긴 course → ② 수강생이 들어간 반의 강의(learn_classes.settings.lectureSlug) → ③ 기본 강의.
+// 그래서 중부·대구처럼 강의가 여러 개여도 수강생 반의 교재를 읽고, 제출 교시 ID도 그 강의 것(jungbu2-day1-session1 등)으로 남는다.
 export const DEFAULT_SLUG = "seoul2_261104";
+export const COURSE_SLUG = /^[a-z0-9_-]{1,80}$/;
+/** 반 참여 코드: 6자리 참여 코드 또는 강의 입장 비밀번호(예: jungbu2ai — 반의 join_code를 비밀번호로 맞춰 둔다) */
+export const JOIN_CODE = /^[A-Za-z0-9]{4,20}$/;
 const BUCKET = "learn-captures";
 
 export class ClassroomUnavailable extends Error {}
@@ -18,7 +23,7 @@ export interface LessonDoc {
   sections: { id: string; title: string; text: string }[];
 }
 /** ended: 수강 기간이 끝났거나 강사가 차단한 경우 그 사유, 아니면 null */
-export interface Membership { classId: string; className: string; name: string; org: string; ended: string | null }
+export interface Membership { classId: string; className: string; name: string; org: string; ended: string | null; lectureSlug?: string | null }
 export interface ResultFile { name: string; content: string }
 export interface TranscriptTurn { role: "user" | "assistant"; text: string }
 export const NO_REFLECTION = "(소감 없음)";
@@ -95,14 +100,25 @@ export class Classroom {
     );
     const m = rows[0];
     if (!m) return null;
-    const cls = await this.rest<{ name: string; access_until?: string | null }[]>(`/rest/v1/learn_classes?select=name,access_until&id=eq.${m.class_id}`, { token: u.token }).catch(() => []);
+    const cls = await this.rest<{ name: string; access_until?: string | null; lecture_slug?: string | null }[]>(
+      `/rest/v1/learn_classes?select=name,access_until,lecture_slug:settings->>lectureSlug&id=eq.${m.class_id}`, { token: u.token },
+    ).catch(() => []);
     const until = cls[0]?.access_until;
+    const lectureSlug = cls[0]?.lecture_slug && COURSE_SLUG.test(cls[0].lecture_slug) ? cls[0].lecture_slug : null;
     const ended = m.blocked
       ? "강사가 이 반의 학습 연결을 끊어 두었습니다."
       : until && Date.parse(until) <= Date.now()
         ? `이 반의 수강 기간이 ${new Date(until).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}에 끝났습니다.`
         : null;
-    return { classId: m.class_id, className: cls[0]?.name ?? "(이름 없음)", name: m.name, org: m.org ?? "", ended };
+    return { classId: m.class_id, className: cls[0]?.name ?? "(이름 없음)", name: m.name, org: m.org ?? "", ended, lectureSlug };
+  }
+
+  /** 읽을 강의: course(교재 버튼이 넘긴 값) → 로그인한 수강생이 들어간 반의 강의 → 기본 강의. 반을 못 읽어도 막지 않는다. */
+  async courseSlug(course?: string | null): Promise<string> {
+    const c = course?.trim().toLowerCase();
+    if (c && COURSE_SLUG.test(c)) return c;
+    if (!currentUser() || !this.canWrite) return DEFAULT_SLUG;
+    return (await this.membership().catch(() => null))?.lectureSlug ?? DEFAULT_SLUG;
   }
 
   /** 로그인한 수강생의 반 수강이 끝났거나 차단됐으면 그 사유. 로그인 안 함·반 미참여·저장소 없음이면 null(공개 교재는 그대로 읽힌다). */
@@ -137,7 +153,7 @@ export class Classroom {
       throw err;
     });
     const row = rows?.[0];
-    if (!row) throw new ClassroomUnavailable("반에 들어가지 못했습니다. 참여 코드를 확인해 주세요.");
+    if (!row) throw new ClassroomUnavailable("반에 들어가지 못했습니다. 강의 비밀번호(참여 코드)를 확인해 주세요.");
     return { classId: row.class_id, className: row.class_name, name, org, ended: null };
   }
 

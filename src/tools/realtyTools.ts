@@ -3,6 +3,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { complexKey, type AptOption, type Parcel, REALTY_SITE, type RealtyDesk, unitKey } from "../realty/realtyprice.js";
+import { effectiveToolPrefs, type EffectiveToolPrefs } from "../office/toolPrefs.js";
 import { READ_ONLY } from "./context.js";
 import { guarded, paged, text } from "./reply.js";
 
@@ -69,7 +70,95 @@ function yearOf(baseDate: string): string {
   return baseDate.slice(0, 4);
 }
 
-export function registerRealtyTools(server: McpServer, realty: RealtyDesk): void {
+/** '2026.1.1'·'2026.04.30'·'20260430'·'2026-04-30' → '2026-04-30' (못 읽으면 undefined) */
+export function isoOf(s: string | undefined): string | undefined {
+  const t = (s ?? "").trim();
+  const m = /^(\d{4})\D+(\d{1,2})\D+(\d{1,2})/.exec(t) ?? /^(\d{4})(\d{2})(\d{2})$/.exec(t);
+  return m ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : undefined;
+}
+
+const r = (s: string) => s.trim();
+
+export type PriceBasis = "notice" | "year";
+
+export interface AsOfPick<T> {
+  row?: T;
+  /** 어떤 가격을 왜 골랐는지 (사람이 읽는 한 줄) */
+  reason: string;
+}
+
+/**
+ * 평가기준일(asOf)에 적용할 공시가격 행 고르기.
+ * - notice: 공시일(없으면 기준일)이 평가기준일 이전·당일인 행 중 가장 최근 (공시 전이면 직전 가격)
+ * - year: 기준연도 = 평가기준일의 연도
+ */
+export function pickAsOf<T extends { baseDate: string; noticeDate?: string }>(rows: T[], asOf: string, basis: PriceBasis): AsOfPick<T> {
+  const year = asOf.slice(0, 4);
+  if (basis === "year") {
+    const row = rows.find((r) => yearOf(isoOf(r.baseDate) ?? r.baseDate) === year);
+    return row
+      ? { row, reason: `평가기준일 ${asOf}이 속한 ${year}년 공시가격(기준일 ${r(row.baseDate)})을 적용했습니다 (기준: 평가일이 속한 해의 공시가격).` }
+      : { reason: `${year}년 공시가격이 없습니다 (아직 공시 전이거나 공시 대상이 아님). basis=notice로 직전 가격을 확인하세요.` };
+  }
+  let best: { row: T; when: string; fromBase: boolean } | undefined;
+  for (const row of rows) {
+    const notice = isoOf(row.noticeDate);
+    const when = notice ?? isoOf(row.baseDate);
+    if (!when || when > asOf) continue;
+    if (!best || when > best.when) best = { row, when, fromBase: !notice };
+  }
+  if (!best) return { reason: `평가기준일 ${asOf} 이전에 공시된 가격이 없습니다 (가장 이른 공시보다 앞선 날짜).` };
+  const parts = [`평가기준일 ${asOf} 현재 공시된 가장 최근 가격(기준일 ${r(best.row.baseDate)}, ${best.fromBase ? "공시일 정보 없음 → 기준일로 판단" : `공시일 ${r(best.row.noticeDate!)}`})을 적용했습니다.`];
+  const sameYear = rows.find((x) => yearOf(isoOf(x.baseDate) ?? x.baseDate) === year);
+  if (sameYear && sameYear !== best.row) {
+    const n = isoOf(sameYear.noticeDate);
+    parts.push(`${year}년 가격은 ${n ? `공시일 ${r(sameYear.noticeDate!)}` : "공시일이"} 평가기준일 이후라 직전 가격을 썼습니다.`);
+  }
+  if (best.fromBase) parts.push("개별주택가격 등 공시일이 없는 자료는 실제 공시일(통상 4월 말)을 확인하세요.");
+  return { row: best.row, reason: parts.join(" ") };
+}
+
+/** 공시가격 표시 옵션 (사용자 설정 + 이번 호출 인자) */
+interface View {
+  year?: number;
+  asOf?: string;
+  basis: PriceBasis;
+  /** 표에 보여 줄 최근 연수 (0 = 전체) */
+  years: number;
+  pyeong: boolean;
+  notes: boolean;
+}
+
+const PYEONG_M2 = 3.305785;
+/** 면적(㎡) 뒤에 붙일 평 환산 ' (12.34평)'. 끄거나 숫자가 아니면 빈 문자열 */
+export function pyeongSuffix(area: string | number, on: boolean): string {
+  const n = typeof area === "number" ? area : Number(String(area).replace(/,/g, "").trim() || NaN);
+  return on && Number.isFinite(n) && n > 0 ? ` (${(n / PYEONG_M2).toFixed(2)}평)` : "";
+}
+const withPyeong = (area: string, on: boolean) => `${area}${pyeongSuffix(area, on)}`;
+
+/** 중심 행 고르기: asOf가 있으면 평가기준일 규칙, 없으면 year(없으면 최신) */
+function focusOf<T extends { baseDate: string; noticeDate?: string }>(rows: T[], v: View, yearKey: (r: T) => string): { row?: T; lines: string[] } {
+  if (v.asOf) {
+    const p = pickAsOf(rows, v.asOf, v.basis);
+    return { row: p.row, lines: [`[적용 가격] ${p.reason}`] };
+  }
+  if (v.year) {
+    const row = rows.find((x) => yearKey(x) === String(v.year));
+    return { row, lines: row ? [] : [`${v.year}년 공시가격이 없습니다 (아직 공시 전이거나 그해 공시 대상이 아님).`] };
+  }
+  return { row: rows[0], lines: [] };
+}
+
+/** 표 행 수 제한 (중심 행은 빠지지 않게) */
+function limitRows<T>(rows: T[], years: number, focus?: T): { shown: T[]; note: string } {
+  if (!years || rows.length <= years) return { shown: rows, note: "" };
+  const shown = rows.slice(0, years);
+  if (focus && !shown.includes(focus)) shown.push(focus);
+  return { shown, note: `※ 최근 ${years}년만 표시했습니다 (전체 ${rows.length}건, 도구 기본값).` };
+}
+
+export function registerRealtyTools(server: McpServer, realty: RealtyDesk, prefs: EffectiveToolPrefs = effectiveToolPrefs(undefined)): void {
   server.registerTool(
     "public_price",
     {
@@ -81,6 +170,7 @@ export function registerRealtyTools(server: McpServer, realty: RealtyDesk): void
         "- kind=house: 개별주택가격(단독·다가구 등).",
         "address는 지번 주소로 주세요 (예: '서울 강남구 역삼동 757', '경기 가평군 가평읍 대곡리 산 12-3'). 도로명 주소만 있으면 먼저 지번 주소로 바꿔 넣으세요.",
         "공동주택은 address에 '역삼래미안 101동 102호'처럼 이어 써도 되고 complex·dong·ho로 나눠 줘도 됩니다. 동·호를 모르면 후보 목록을 [NEEDS_INPUT]으로 돌려줍니다.",
+        "양도·취득·상속·증여일처럼 평가기준일이 있으면 asOf(YYYY-MM-DD)로 넣으세요. 그날 적용할 공시가격 행을 골라(기본: 평가일 현재 공시된 가격, 공시 전이면 직전 가격) 이유와 함께 보여 줍니다.",
         "오피스텔·상업용 건물 기준시가(국세청 고시)는 이 도구 범위가 아닙니다.",
       ].join("\n"),
       inputSchema: {
@@ -90,51 +180,69 @@ export function registerRealtyTools(server: McpServer, realty: RealtyDesk): void
         dong: z.string().max(20).optional().describe("공동주택 동 (예: 101, 101동, 가동)"),
         ho: z.string().max(20).optional().describe("공동주택 호 (예: 1502, 1502호)"),
         year: z.number().int().min(1990).max(2100).optional().describe("특정 기준연도만 강조해서 보고 싶을 때"),
+        asOf: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("평가기준일(양도·취득·상속·증여일 등, YYYY-MM-DD). 주면 그날 적용할 공시가격 행을 골라 이유와 함께 보여 줌"),
+        basis: z
+          .enum(["notice", "year"])
+          .optional()
+          .describe("asOf 적용 기준: notice=평가일 현재 공시된 가격(공시 전이면 직전), year=평가일이 속한 해의 가격. 빼면 사용자 설정 (기본 notice)"),
+        pyeong: z.boolean().optional().describe("면적 옆에 평 환산 표시. 빼면 사용자 설정"),
         area: z.number().positive().optional().describe("kind=land에서 토지 면적(㎡). 주면 연도별 토지 기준시가 계산"),
         cursor: z.number().int().min(0).optional(),
       },
       annotations: READ_ONLY,
     },
-    guarded(async ({ kind, address, complex, dong, ho, year, area, cursor }) => {
+    guarded(async ({ kind, address, complex, dong, ho, year, asOf, basis, pyeong, area, cursor }) => {
+      const v: View = { year, asOf, basis: basis ?? prefs.realty.basis, years: prefs.realty.years, pyeong: pyeong ?? prefs.realty.pyeong, notes: prefs.realty.notes };
       const parcel = await realty.resolveAddress(address);
-      if (kind === "land") return paged(await landReply(realty, parcel, year, area), cursor, 12_000, false);
-      if (kind === "house") return paged(await houseReply(realty, parcel, year), cursor, 12_000, false);
-      return aptReply(realty, parcel, { complex, dong, ho }, year, cursor);
+      if (kind === "land") return paged(await landReply(realty, parcel, v, area), cursor, 12_000, false);
+      if (kind === "house") return paged(await houseReply(realty, parcel, v), cursor, 12_000, false);
+      return aptReply(realty, parcel, { complex, dong, ho }, v, cursor);
     }, "부동산 공시가격 알리미(realtyprice.kr)"),
   );
 }
 
-async function landReply(realty: RealtyDesk, p: Parcel, year: number | undefined, area: number | undefined): Promise<string> {
+async function landReply(realty: RealtyDesk, p: Parcel, v: View, area: number | undefined): Promise<string> {
   const rows = await realty.landPrices(p);
   if (!rows.length) return `[NOT_FOUND] ${p.label}: 개별공시지가가 없습니다. 지번·산 여부를 확인하세요 (공공용지 등은 공시되지 않을 수 있음).\n${SOURCE}`;
-  const focus = year ? rows.find((r) => r.year === String(year)) : rows[0];
+  const { row: focus, lines } = focusOf(rows, v, (r) => r.year);
   const out = [`■ 개별공시지가 — ${rows[0].addr || p.label}`, SOURCE, ""];
   if (focus) {
     out.push(`**${focus.year}년(기준일 ${focus.baseDate}) ${won(focus.pricePerM2)}원/㎡** · 공시일 ${focus.noticeDate}`);
-    if (area) out.push(`토지 기준시가: ${won(focus.pricePerM2)}원 × ${area.toLocaleString("ko-KR")}㎡ = **${won(Math.trunc(focus.pricePerM2 * area))}원**`);
-    out.push("");
-  } else if (year) out.push(`${year}년 공시가격이 없습니다 (아직 공시 전이거나 그해 공시 대상이 아님).`, "");
+    if (area) out.push(`토지 기준시가: ${won(focus.pricePerM2)}원 × ${area.toLocaleString("ko-KR")}㎡${pyeongSuffix(area, v.pyeong)} = **${won(Math.trunc(focus.pricePerM2 * area))}원**`);
+  }
+  if (lines.length) out.push(...lines);
+  if (focus || lines.length) out.push("");
   out.push(area ? "| 기준연도 | 기준일 | 공시지가(원/㎡) | 토지 기준시가(원) | 공시일 | 비고 |\n|---|---|---:|---:|---|---|" : "| 기준연도 | 기준일 | 공시지가(원/㎡) | 공시일 | 비고 |\n|---|---|---:|---|---|");
-  for (const r of rows) {
+  const { shown, note } = limitRows(rows, v.years, focus);
+  for (const r of shown) {
     const cells = [r.year, r.baseDate, won(r.pricePerM2), ...(area ? [won(Math.trunc(r.pricePerM2 * area))] : []), r.noticeDate, r.note];
     out.push(`| ${cells.join(" | ")} |`);
   }
-  out.push("", ...TAX_NOTES.land);
+  if (note) out.push(note);
+  if (v.notes) out.push("", ...TAX_NOTES.land);
   return out.join("\n");
 }
 
-async function houseReply(realty: RealtyDesk, p: Parcel, year: number | undefined): Promise<string> {
+async function houseReply(realty: RealtyDesk, p: Parcel, v: View): Promise<string> {
   const rows = await realty.housePrices(p);
   if (!rows.length) {
     return `[NOT_FOUND] ${p.label}: 개별주택가격이 없습니다. 아파트·연립·다세대면 kind=apartment로, 나대지면 kind=land로 조회하세요.\n${SOURCE}`;
   }
-  const focus = year ? rows.find((r) => yearOf(r.baseDate) === String(year)) : rows[0];
+  const { row: focus, lines } = focusOf(rows, v, (r) => yearOf(r.baseDate));
   const out = [`■ 개별주택가격 — ${rows[0].addr || p.label}`, SOURCE, ""];
-  if (focus) out.push(`**${focus.baseDate} 기준 ${won(focus.price)}원**${focus.building ? ` (건물 ${focus.building})` : ""}`, "");
-  else if (year) out.push(`${year}년 공시가격이 없습니다.`, "");
+  if (focus) out.push(`**${focus.baseDate} 기준 ${won(focus.price)}원**${focus.building ? ` (건물 ${focus.building})` : ""}`);
+  if (lines.length) out.push(...lines);
+  if (focus || lines.length) out.push("");
   out.push("| 기준일 | 주택가격(원) | 토지대장 면적(㎡) | 산정 대지면적(㎡) | 건물 연면적(㎡) | 주택 연면적(㎡) |", "|---|---:|---:|---:|---:|---:|");
-  for (const r of rows) out.push(`| ${r.baseDate}${r.building ? ` (${r.building})` : ""} | ${won(r.price)} | ${r.landArea} | ${r.calcLandArea} | ${r.floorArea} | ${r.residentialArea} |`);
-  out.push("", ...TAX_NOTES.house);
+  const a = (x: string) => withPyeong(x, v.pyeong);
+  const { shown, note } = limitRows(rows, v.years, focus);
+  for (const r of shown) out.push(`| ${r.baseDate}${r.building ? ` (${r.building})` : ""} | ${won(r.price)} | ${a(r.landArea)} | ${a(r.calcLandArea)} | ${a(r.floorArea)} | ${a(r.residentialArea)} |`);
+  if (note) out.push(note);
+  if (v.notes) out.push("", ...TAX_NOTES.house);
   return out.join("\n");
 }
 
@@ -142,7 +250,7 @@ async function aptReply(
   realty: RealtyDesk,
   p: Parcel,
   given: { complex?: string; dong?: string; ho?: string },
-  year: number | undefined,
+  v: View,
   cursor: number | undefined,
 ) {
   const parsed = splitUnit(p.rest);
@@ -179,18 +287,21 @@ async function aptReply(
 
   const rows = await realty.aptPrices(p, apt, dong, unit);
   if (!rows.length) return text(`[NOT_FOUND] ${apt.name} ${dong.name}동 ${unit.name}호: 공동주택가격이 없습니다.\n${SOURCE}`);
-  const focus = year ? rows.find((r) => yearOf(r.baseDate) === String(year)) : rows[0];
+  const { row: focus, lines } = focusOf(rows, v, (r) => yearOf(r.baseDate));
   const head = rows[0];
   const out = [
-    `■ 공동주택가격 — ${head.apt} ${head.dong}동 ${head.ho}호 (전용 ${head.area}㎡)`,
+    `■ 공동주택가격 — ${head.apt} ${head.dong}동 ${head.ho}호 (전용 ${head.area}㎡${pyeongSuffix(head.area, v.pyeong)})`,
     `소재지: ${head.addr}${head.roadAddr ? ` / ${head.roadAddr}` : ""}`,
     SOURCE,
     "",
   ];
-  if (focus) out.push(`**${focus.baseDate} 기준 ${won(focus.price)}원** · 공시일 ${focus.noticeDate}`, "");
-  else if (year) out.push(`${year}년 공시가격이 없습니다.`, "");
+  if (focus) out.push(`**${focus.baseDate} 기준 ${won(focus.price)}원** · 공시일 ${focus.noticeDate}`);
+  if (lines.length) out.push(...lines);
+  if (focus || lines.length) out.push("");
   out.push("| 기준일 | 공동주택가격(원) | 전용면적(㎡) | 공시일 |", "|---|---:|---:|---|");
-  for (const r of rows) out.push(`| ${r.baseDate} | ${won(r.price)} | ${r.area} | ${r.noticeDate} |`);
-  out.push("", ...TAX_NOTES.apartment);
+  const { shown, note } = limitRows(rows, v.years, focus);
+  for (const r of shown) out.push(`| ${r.baseDate} | ${won(r.price)} | ${withPyeong(r.area, v.pyeong)} | ${r.noticeDate} |`);
+  if (note) out.push(note);
+  if (v.notes) out.push("", ...TAX_NOTES.apartment);
   return paged(out.join("\n"), cursor, 12_000, false);
 }

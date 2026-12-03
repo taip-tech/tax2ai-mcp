@@ -188,6 +188,19 @@ test("비회원: 본인 OC가 있으면 로그인 없이 그 키로만, 없으�
   s.close();
 });
 
+test("ALLOW_ANONYMOUS=1: 로그인·OC 없이도 공용 키로 쓰고, 잘못된 토큰은 여전히 401", async () => {
+  const s = await start({ ...OAUTH, ALLOW_ANONYMOUS: "1" }, { verifier: loggedIn, savedKey: async () => "must-not-use" });
+  assert.equal((await s.call("/mcp", "가")).status, 200);
+  assert.deepEqual(s.seen, ["serverkey"]);
+  s.close();
+  const reject: TokenVerifier = async () => {
+    throw new Error("no");
+  };
+  const bad = await start({ ...OAUTH, ALLOW_ANONYMOUS: "1" }, { verifier: reject });
+  assert.equal((await bad.call("/mcp", "가", { authorization: "Bearer bad" })).status, 401);
+  bad.close();
+});
+
 test("비회원: 잘못된 토큰은 OC가 있어도 401, ALLOW_QUERY_OC=0이면 쿼리로 우회 불가", async () => {
   const reject: TokenVerifier = async () => {
     throw new Error("no");
